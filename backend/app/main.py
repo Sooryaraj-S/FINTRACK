@@ -1,0 +1,34 @@
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from . import models
+from .database import Base, engine
+from .routers import (auth_router, customers_router, dashboard_router, integrations_router,
+                      insights_router, invoices_router, suppliers_router, transactions_router)
+from .integrations.sns_workbench.webhook import router as sns_webhook_router
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="AI FinTrack API", version="1.0.0", lifespan=lifespan,
+              description="Business-scoped financial management API. See /docs for OpenAPI.")
+_origins = [origin.strip() for origin in os.getenv(
+    "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+).split(",") if origin.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_credentials=True,
+                   allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+for router in (auth_router, transactions_router, dashboard_router, customers_router, suppliers_router,
+               invoices_router, integrations_router, insights_router, sns_webhook_router):
+    app.include_router(router)
+
+
+@app.get("/api/v1/health", tags=["health"])
+def health():
+    return {"status": "ok"}
