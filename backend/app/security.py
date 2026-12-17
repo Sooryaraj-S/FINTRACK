@@ -7,11 +7,9 @@ from datetime import datetime, timedelta, timezone
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import User
+from .models import parse_id
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
 if not SECRET_KEY and os.getenv("APP_ENV", "development") == "production":
@@ -39,20 +37,21 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: int) -> str:
+def create_access_token(user_id: str) -> str:
     expires = datetime.now(timezone.utc) + timedelta(minutes=TOKEN_MINUTES)
     return jwt.encode({"sub": str(user_id), "exp": expires}, SECRET_KEY, algorithm=ALGORITHM)
 
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-    database: Session = Depends(get_db),
-) -> User:
+    database=Depends(get_db),
+) -> dict:
     if credentials is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
     try:
         subject = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM]).get("sub")
-        user = database.scalar(select(User).where(User.id == int(subject)))
+        user_id = parse_id(subject) if isinstance(subject, str) else None
+        user = database.users.find_one({"_id": user_id}) if user_id else None
     except (jwt.PyJWTError, TypeError, ValueError):
         user = None
     if user is None:

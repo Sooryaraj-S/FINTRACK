@@ -8,7 +8,7 @@ client.interceptors.request.use((config) => {
 })
 
 export type Transaction = {
-  id: number
+  id: string
   type: 'income' | 'expense' | 'sale' | 'purchase' | 'customer_payment' | 'supplier_payment'
   amount: number
   category: string
@@ -28,16 +28,19 @@ export type Summary = {
   profit: number
   receivables: number
   cash_balance: number
+  cash_flow_status: 'healthy' | 'warning' | 'critical'
+  insights: string[]
+  workflow_status: { enabled: boolean; configured_workflows: number }
   trend: { date: string; income: number; expenses: number }[]
   recent: Transaction[]
 }
 
-export type Contact = { id: number; name: string; email: string; phone: string; address: string }
+export type Contact = { id: string; name: string; email: string; phone: string; address: string }
 export type EventRecord = { id: string; event_type: string; status: string; created_at: string; payload: Record<string, unknown> }
 export type SNSWorkflow = { name: string; event_type: string; configured: boolean; enabled: boolean }
 export type SNSIntegrationEvent = {
   id: string
-  business_id: number
+  business_id: string
   workflow_name: string
   event_type: string
   payload: Record<string, unknown>
@@ -58,7 +61,7 @@ export type SNSIntegrationStatus = {
   health_check: 'configuration_only'
   message: string
 }
-export type Invoice = { id: number; customer_id: number; amount_due: number; due_date: string; created_at: string }
+export type Invoice = { id: string; customer_id: string; amount_due: number; due_date: string; created_at: string }
 
 export const api = {
   register: (data: { email: string; password: string; business_name: string; owner_name: string; category: string; currency: string }) => client.post('/auth/register', data),
@@ -67,8 +70,8 @@ export const api = {
   summary: (start?: string, end?: string) => client.get<Summary>('/dashboard/summary', { params: { start, end } }),
   transactions: (params?: { search?: string; type?: string }) => client.get<Transaction[]>('/transactions', { params }),
   createTransaction: (data: Omit<Transaction, 'id'>) => client.post<Transaction>('/transactions', data),
-  updateTransaction: (id: number, data: Omit<Transaction, 'id'>) => client.put<Transaction>(`/transactions/${id}`, data),
-  deleteTransaction: (id: number) => client.delete(`/transactions/${id}`),
+  updateTransaction: (id: string, data: Omit<Transaction, 'id'>) => client.put<Transaction>(`/transactions/${id}`, data),
+  deleteTransaction: (id: string) => client.delete(`/transactions/${id}`),
   customers: () => client.get<Contact[]>('/customers'),
   createCustomer: (data: Omit<Contact, 'id'>) => client.post<Contact>('/customers', data),
   suppliers: () => client.get<Contact[]>('/suppliers'),
@@ -81,15 +84,17 @@ export const api = {
     client.get<{ items: SNSIntegrationEvent[]; total: number; limit: number; offset: number }>('/integrations/sns/events', { params }),
   snsActivity: (limit = 10) => client.get<SNSIntegrationEvent[]>('/integrations/sns/activity', { params: { limit } }),
   retrySnsEvent: (eventId: string) => client.post<SNSIntegrationEvent>(`/integrations/sns/events/${eventId}/retry`),
-  sendPaymentReminder: (invoiceId: number) => client.post<SNSIntegrationEvent>(`/integrations/sns/invoices/${invoiceId}/remind`),
+  sendPaymentReminder: (invoiceId: string) => client.post<SNSIntegrationEvent>(`/integrations/sns/invoices/${invoiceId}/remind`),
   checkOverdueReminders: (check_date?: string) =>
     client.post<{ checked: number; queued: number; check_date: string }>('/integrations/sns/payment-reminders/check', null, { params: { check_date } }),
   triggerDailySummary: (summary_date?: string) =>
     client.post<SNSIntegrationEvent>('/integrations/sns/daily-summary', null, { params: { summary_date } }),
+  triggerWeeklySummary: (week_end?: string) =>
+    client.post<SNSIntegrationEvent>('/integrations/sns/weekly-summary', null, { params: { week_end } }),
   triggerMonthlyReport: (year?: number, month?: number) =>
     client.post<SNSIntegrationEvent>('/integrations/sns/monthly-report', null, { params: { year, month } }),
   invoices: () => client.get<Invoice[]>('/invoices'),
-  createInvoice: (data: { customer_id: number; amount_due: number; due_date: string }) =>
+  createInvoice: (data: { customer_id: string; amount_due: number; due_date: string }) =>
     client.post<Invoice>('/invoices', data),
   insights: () => client.get<{ configured: boolean; provider: string | null; insights: string[]; message: string }>('/insights'),
 }

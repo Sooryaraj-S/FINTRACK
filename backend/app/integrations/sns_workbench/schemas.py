@@ -1,15 +1,14 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class TransactionCreatedPayload(BaseModel):
-    event_type: Literal["transaction.created"] = "transaction.created"
-    business_id: int
-    transaction_id: int
+    event_type: Literal["transaction.created", "transaction.updated"] = "transaction.created"
+    business_id: str
+    transaction_id: str
     transaction_type: str
     amount: Decimal
     category: str
@@ -19,9 +18,9 @@ class TransactionCreatedPayload(BaseModel):
 
 class PaymentOverduePayload(BaseModel):
     event_type: Literal["payment.overdue"] = "payment.overdue"
-    business_id: int
-    customer_id: int
-    invoice_id: int
+    business_id: str
+    customer_id: str
+    invoice_id: str
     amount_due: Decimal
     due_date: date
     days_overdue: int = Field(ge=1)
@@ -30,7 +29,7 @@ class PaymentOverduePayload(BaseModel):
 
 class DailySummaryPayload(BaseModel):
     event_type: Literal["summary.daily"] = "summary.daily"
-    business_id: int
+    business_id: str
     date: date
     revenue: Decimal
     expenses: Decimal
@@ -39,9 +38,34 @@ class DailySummaryPayload(BaseModel):
     currency: str
 
 
+class WeeklySummaryPayload(BaseModel):
+    event_type: Literal["summary.weekly"] = "summary.weekly"
+    business_id: str
+    week_start: date
+    week_end: date
+    revenue: Decimal
+    expenses: Decimal
+    profit: Decimal
+    outstanding_payments: Decimal
+    cash_flow_status: Literal["healthy", "warning", "critical"]
+    currency: str
+
+
+class FinancialAlertPayload(BaseModel):
+    event_type: Literal["financial.alert"] = "financial.alert"
+    business_id: str
+    alert_type: Literal["cash_flow", "receivables", "expense_trend"]
+    severity: Literal["warning", "critical"]
+    period_start: date
+    period_end: date
+    message: str = Field(min_length=1, max_length=1000)
+    amount: Decimal | None = None
+    currency: str
+
+
 class MonthlyReportPayload(BaseModel):
     event_type: Literal["report.monthly"] = "report.monthly"
-    business_id: int
+    business_id: str
     year: int
     month: int = Field(ge=1, le=12)
     revenue: Decimal
@@ -54,8 +78,8 @@ class MonthlyReportPayload(BaseModel):
 
 class ExpenseAnomalyPayload(BaseModel):
     event_type: Literal["expense.anomaly"] = "expense.anomaly"
-    business_id: int
-    transaction_id: int
+    business_id: str
+    transaction_id: str
     amount: Decimal
     category: str
     transaction_date: date
@@ -67,8 +91,8 @@ class ExpenseAnomalyPayload(BaseModel):
 
 
 class IntegrationEventRecord(BaseModel):
-    id: UUID
-    business_id: int
+    id: str
+    business_id: str
     workflow_name: str
     event_type: str
     payload: dict[str, Any]
@@ -93,7 +117,7 @@ class SNSAPIResult(BaseModel):
 
 
 class CallbackBody(BaseModel):
-    event_id: UUID
+    event_id: str = Field(min_length=24, max_length=24)
     status: Literal["completed", "failed"]
     execution_reference: str | None = Field(default=None, max_length=255)
     result_summary: str | None = Field(default=None, max_length=4000)

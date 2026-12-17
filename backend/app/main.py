@@ -1,11 +1,11 @@
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from pymongo.errors import PyMongoError
 
-from . import models
-from .database import Base, engine
+from .database import close_database, ensure_database, get_db
 from .routers import (auth_router, customers_router, dashboard_router, integrations_router,
                       insights_router, invoices_router, suppliers_router, transactions_router)
 from .integrations.sns_workbench.webhook import router as sns_webhook_router
@@ -13,8 +13,11 @@ from .integrations.sns_workbench.webhook import router as sns_webhook_router
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    yield
+    ensure_database()
+    try:
+        yield
+    finally:
+        close_database()
 
 
 app = FastAPI(title="AI FinTrack API", version="1.0.0", lifespan=lifespan,
@@ -30,5 +33,12 @@ for router in (auth_router, transactions_router, dashboard_router, customers_rou
 
 
 @app.get("/api/v1/health", tags=["health"])
-def health():
-    return {"status": "ok"}
+def health(database=Depends(get_db)):
+    try:
+        database.command("ping")
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="MongoDB is unavailable",
+        ) from exc
+    return {"status": "ok", "database": "connected"}

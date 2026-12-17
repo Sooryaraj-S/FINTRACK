@@ -1,14 +1,34 @@
 import asyncio
 import logging
 from typing import Any
-from uuid import UUID
 
 import httpx
+from pydantic import ValidationError
 
 from .config import SNSSettings, redact_sensitive_text
-from .schemas import SNSAPIResult, extract_path
+from .schemas import (
+    DailySummaryPayload,
+    ExpenseAnomalyPayload,
+    FinancialAlertPayload,
+    MonthlyReportPayload,
+    PaymentOverduePayload,
+    SNSAPIResult,
+    TransactionCreatedPayload,
+    WeeklySummaryPayload,
+    extract_path,
+)
 
 logger = logging.getLogger(__name__)
+_PAYLOAD_MODELS = {
+    "transaction.created": TransactionCreatedPayload,
+    "transaction.updated": TransactionCreatedPayload,
+    "payment.overdue": PaymentOverduePayload,
+    "summary.daily": DailySummaryPayload,
+    "summary.weekly": WeeklySummaryPayload,
+    "report.monthly": MonthlyReportPayload,
+    "expense.anomaly": ExpenseAnomalyPayload,
+    "financial.alert": FinancialAlertPayload,
+}
 
 
 class SNSClient:
@@ -19,12 +39,20 @@ class SNSClient:
     async def post(
         self,
         *,
-        event_id: UUID,
+        event_id: Any,
         workflow_name: str,
         url: str,
         payload: dict[str, Any],
+        idempotency_key: str,
     ) -> SNSAPIResult:
-        headers = {"Content-Type": "application/json"}
+        payload_model = _PAYLOAD_MODELS.get(payload.get("event_type"))
+        if payload_model is None:
+            return SNSAPIResult(success=False, error_message="SNS event type is not supported")
+        try:
+            validated_payload = payload_model.model_validate(payload).model_dump(mode="json")
+        except ValidationError:
+            return SNSAPIResult(success=False, error_message="SNS payload validation failed")
+        headers = {"Content-Type": "application/json", "Idempotency-Key": idempotency_key}
         if self.settings.sns_api_key:
             scheme = self.settings.sns_auth_scheme.strip()
             try:
@@ -47,7 +75,7 @@ class SNSClient:
                     timeout=self.settings.sns_timeout_seconds,
                     transport=self.transport,
                 ) as client:
-                    response = await client.post(url, json=payload, headers=headers)
+                    response = await client.post(url, json=validated_payload, headers=headers)
             except httpx.TimeoutException:
                 logger.warning("SNS timeout event_id=%s workflow=%s attempt=%s",
                                event_id, workflow_name, attempt + 1)

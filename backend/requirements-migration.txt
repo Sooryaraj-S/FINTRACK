@@ -1,0 +1,2 @@
+# Optional one-time dependency for scripts/migrate_mysql_to_mongodb.py.
+PyMySQL>=1.1,<2.0

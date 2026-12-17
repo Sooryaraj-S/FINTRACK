@@ -1,173 +1,134 @@
-# SNS Workbench Integration
+# SNS Agent Workbench Integration
 
-AI FinTrack is the source of truth for business, customer, invoice, and transaction data. SNS Workbench receives POSTed workflow event payloads and may report execution status through the callback. It must not be used to create, edit, or overwrite any FinTrack financial record.
+FinTrack remains the source of truth for businesses, financial transactions, contacts, invoices, and integration history. The Workbench HTTP Request node must not bypass FinTrack validation or write directly to MongoDB.
 
-The integration is opt-in (`SNS_ENABLED=false` by default). Missing workflow URLs or delivery failures are recorded in the integration event history and do not roll back a committed transaction.
+The repository does not contain SNS Agent Workbench API documentation or a verified workspace contract. This guide documents the standard HTTP request FinTrack accepts and the existing configurable generic outbound webhook. Confirm platform-specific node settings, credentials, and callback support in the actual Workbench workspace before enabling them.
 
-## Connection setup
+## Workbench HTTP Request node: create a transaction
 
-1. Apply the Alembic migration from `backend/` with `alembic upgrade head` to create the event and invoice tables.
-2. Configure the environment variables below in the backend deployment secret/configuration store. Never commit actual credentials or copy them into workflow logs.
-3. Obtain the actual per-workflow webhook URLs, authentication requirements, response contract, and callback contract from the SNS Workbench workspace owner and verify every item in the checklist before enabling production delivery.
-4. Configure each desired `SNS_WF_*_URL`. URLs may be absolute. If `SNS_BASE_URL` is set, a relative workflow URL is joined to it.
-5. Configure `SNS_API_KEY`, `SNS_AUTH_HEADER_NAME`, and `SNS_AUTH_SCHEME` only as confirmed by SNS Workbench.
-6. Set `SNS_CALLBACK_SECRET` to a separate high-entropy secret and configure the SNS callback to send it in `SNS_CALLBACK_SECRET_HEADER`.
-7. Set `SNS_ENABLED=true` only after a test workflow has been verified.
+Place an HTTP Request node after Workbench's transaction validation step:
 
-No undocumented health endpoint is called. `GET /api/v1/integrations/sns/status` reports configuration only and labels itself `configuration_only`; it is not evidence that SNS Workbench is reachable.
+| Setting | Value |
+|---|---|
+| Method | `POST` |
+| URL | `https://<fintrack-api-host>/api/v1/transactions` |
+| Content type | `application/json` |
+| Authorization | `Bearer <FinTrack JWT>` |
+| Idempotency | `Idempotency-Key: <unique validated event ID>` (recommended) |
 
-## Authentication and configuration
+Store the JWT in the Workbench's server-side credential/secret store. Do not put the JWT, MongoDB URI, SNS key, or callback secret in React code or a `VITE_*` setting. The token must belong to a FinTrack user authorized for the business being sent.
 
-The outbound client sends JSON with HTTP POST. When `SNS_API_KEY` is non-empty, it sends the configured authentication header with the configured scheme and key. Request/response logs contain event IDs, workflow names, attempt/status, and safe error-class metadata; payloads, response bodies, URLs, and credentials are not logged. HTTP 5xx and network/timeout failures use exponential backoff; HTTP 4xx is not retried.
+Request body:
 
-All authenticated SNS management and trigger APIs use the current user's business scope. The unauthenticated callback is protected by the configured shared-secret header and constant-time secret comparison. It can update only the matching `integration_events` row. Unknown event IDs are rejected.
+```json
+{
+  "businessId": "BUS<business-key-from-auth-me>",
+  "transaction": {
+    "amountPaise": 150000,
+    "description": "Daily product sales",
+    "paymentMethod": "cash",
+    "type": "income",
+    "transactionDate": "2026-12-16",
+    "category": "Sales"
+  }
+}
+```
 
-## Workflow trigger setup
+`businessId` must match the authenticated user's workspace. `amountPaise` must be a positive JSON integer (150000 is ₹1,500.00). The new contract accepts `income`, `expense`, or `purchase`; the date must be ISO `YYYY-MM-DD`; and category must be non-empty. A successful response contains the MongoDB ObjectId in `id`, `businessId`, and `amountPaise`. An identical retry with the same idempotency key returns the existing transaction; using that key for different transaction data returns HTTP 409.
 
-The webhook URL for each workflow is independently configurable. SNS Workbench should be configured to accept the JSON payload for that workflow. FinTrack does not assume SNS-specific endpoint paths, callback formats, or response contents.
+FinTrack also supports the existing flat snake_case request used by the React UI, including the legacy `sale`, `customer_payment`, and `supplier_payment` types. New Workbench workflows should use the nested paise contract.
 
-| Workflow | Environment variable | FinTrack event type | Initiation |
-|---|---|---|---|
-| Transaction automation | `SNS_WF_TRANSACTION_URL` | `transaction.created` | Queued after a transaction create commit |
-| Payment reminder | `SNS_WF_PAYMENT_REMINDER_URL` | `payment.overdue` | Daily overdue check or manual reminder |
-| Daily financial summary | `SNS_WF_DAILY_SUMMARY_URL` | `summary.daily` | `POST /api/v1/integrations/sns/daily-summary` |
-| Monthly financial report | `SNS_WF_MONTHLY_REPORT_URL` | `report.monthly` | `POST /api/v1/integrations/sns/monthly-report` |
-| Unusual expense alert | `SNS_WF_EXPENSE_ALERT_URL` | `expense.anomaly` | Queued after an expense/purchase commit when a rule matches |
+## Read transactions
 
-`POST /api/v1/integrations/sns/payment-reminders/check` checks a business's overdue invoices and queues reminders. A deployment's existing trusted scheduler may call this authenticated endpoint; this integration does not install or run a scheduler. `POST /api/v1/integrations/sns/invoices/{invoice_id}/remind` sends a manual reminder. Both calls generate payloads by re-reading the invoice, customer, and business from the database.
+The Workbench can use a separate authenticated HTTP Request node to retrieve business-scoped data:
 
-Invoices are business-scoped records at `POST /api/v1/invoices` and `GET /api/v1/invoices`. An invoice contains a customer, positive amount due, and due date. It is considered overdue when `due_date` is before the check date and `amount_due` is positive. This minimal invoice surface does not manage payment settlement; other financial workflows must update verified invoice data.
+```text
+GET /api/v1/transactions?businessId=BUS...&type=income&category=Sales&startDate=2026-12-01&endDate=2026-12-31
+Authorization: Bearer <FinTrack JWT>
+```
 
-## Payload schemas
+Supported filters include `businessId`, `type`, `category`, `startDate`, `endDate`, and the existing `search`, `limit`, and `offset`. Requests for a `businessId` other than the authenticated user's are rejected with HTTP 403. The API also retains `start` and `end` date filters for existing callers.
 
-Payloads are assembled from committed database records. Amounts are decimal values encoded as JSON decimal strings to avoid binary floating-point rounding.
+## Optional outbound workflow notifications
 
-**Transaction (`transaction.created`)**
+FinTrack can send a post-commit transaction analysis event to a configured Workbench webhook. This is separate from the Workbench HTTP Request node that creates a transaction:
+
+1. Workbench validates and sends the transaction to `POST /api/v1/transactions`.
+2. FastAPI validates authorization and fields, then saves the integer-paise transaction to MongoDB.
+3. After the write commits, FastAPI creates a business-scoped integration event.
+4. If `SNS_ENABLED=true` and `SNS_WF_TRANSACTION_URL` is configured, FastAPI sends a validated JSON payload with retries.
+5. Delivery and retry outcomes are available from the FinTrack SNS event/activity APIs.
+
+Do not configure the outbound notification workflow to call the transaction-create endpoint for the same event. That can create duplicate transactions or a workflow loop. Use an HTTP Request node calling the transaction API only when Workbench is the source initiating the transaction.
+
+Configure outbound variables in backend `.env` or the deployment secret store:
+
+```dotenv
+SNS_ENABLED=false
+SNS_WF_TRANSACTION_URL=
+SNS_API_KEY=
+SNS_AUTH_HEADER_NAME=Authorization
+SNS_AUTH_SCHEME=Bearer
+SNS_TIMEOUT_SECONDS=10
+SNS_MAX_RETRIES=2
+```
+
+Use the platform's actual webhook URL and authentication format; the defaults are generic placeholders, not verified SNS Agent Workbench capabilities. Never put these values in frontend code. The optional `SNS_CALLBACK_*` settings support a shared-secret callback only when the Workbench workspace has been configured to send the documented callback body and header. No callback route, status, response shape, or health-check behavior should be assumed without verifying that workspace.
+
+### Example outbound payload
+
+Payload amounts are derived from persisted integer paise and converted to rupee decimal strings for financial analysis:
 
 ```json
 {
   "event_type": "transaction.created",
-  "business_id": 12,
-  "transaction_id": 804,
-  "transaction_type": "expense",
-  "amount": "1250.00",
-  "category": "Inventory",
-  "transaction_date": "2026-12-15",
+  "business_id": "BUS<business-key>",
+  "transaction_id": "<mongodb-object-id>",
+  "transaction_type": "income",
+  "amount": "1500.00",
+  "category": "Sales",
+  "transaction_date": "2026-12-16",
   "currency": "INR"
 }
 ```
 
-**Payment reminder (`payment.overdue`)**
+Webhook payloads are validated against the event-specific Pydantic schema before sending. The outbound request includes an `Idempotency-Key` header derived from the persisted event. The notification event has a separate MongoDB record and never changes the financial transaction.
 
-```json
-{
-  "event_type": "payment.overdue",
-  "business_id": 12,
-  "customer_id": 37,
-  "invoice_id": 61,
-  "amount_due": "3200.00",
-  "due_date": "2026-12-10",
-  "days_overdue": 5,
-  "currency": "INR"
-}
-```
+## Integration status and logs
 
-**Daily summary (`summary.daily`)**
-
-Contains `business_id`, `date`, `revenue`, `expenses`, `profit`, `outstanding_payments`, and `currency`; totals use the existing FinTrack financial summary logic over database transactions.
-
-**Monthly report (`report.monthly`)**
-
-Contains `business_id`, `year`, `month`, `revenue`, `expenses`, `profit`, `category_breakdown`, `currency`, and `report_request` (`generate_or_distribute`). Category keys are prefixed as `income:<category>` or `expense:<category>`. Totals and category amounts come from that business's transactions for the requested month.
-
-**Expense alert (`expense.anomaly`)**
-
-Contains `business_id`, `transaction_id`, `amount`, `category`, `transaction_date`, `currency`, and `rule_matched`. A matching statistical rule also includes `category_mean`, `category_stddev`, and `category_limit`. Expense and purchase transactions are compared with prior records in the same business/category; the statistical test uses population standard deviation. An alert is created when amount strictly exceeds the configured absolute threshold or the category mean plus configured standard-deviation multiplier.
-
-The endpoint accepts callback JSON through an environment-configured root path and field names. The normalized callback fields are `event_id`, `status` (`completed` or `failed`), optional `execution_reference`, optional `result_summary`, and optional `error`. For callback correlation, configure `SNS_CALLBACK_EVENT_ID_OUTBOUND_FIELD` to the verified event-ID property the SNS workflow will copy from the trigger request into its callback; when unset, no integration-event ID is added to the trigger payload. Only `status`, execution reference, result summary, error, and completion timestamp are changed on the event row.
-
-## Backend event mapping and APIs
+Authenticated API routes:
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/v1/integrations/sns/workflows` | Configured workflow names and whether each URL is present |
-| `GET /api/v1/integrations/sns/status` | Explicit configuration-only status |
-| `GET /api/v1/integrations/sns/events?workflow=&status=&limit=&offset=` | Business-scoped, paginated history |
-| `GET /api/v1/integrations/sns/activity?limit=` | Business-scoped recent event activity |
-| `POST /api/v1/integrations/sns/events/{id}/retry` | Retry a failed SNS event using the same event row and idempotency key |
-| `POST /api/v1/integrations/sns/callback` | Secret-protected SNS completion/failure callback |
-| `POST /api/v1/integrations/sns/invoices/{invoice_id}/remind` | Manual reminder |
-| `POST /api/v1/integrations/sns/payment-reminders/check` | Run an overdue-invoice check for the authenticated business |
-| `POST /api/v1/integrations/sns/daily-summary` | Request a date-specific daily summary |
-| `POST /api/v1/integrations/sns/monthly-report?year=&month=` | Request a monthly report |
+| `GET /api/v1/integrations/sns/workflows` | Configured workflow names and whether URLs are present |
+| `GET /api/v1/integrations/sns/status` | Configuration only; does not make an undocumented SNS health request |
+| `GET /api/v1/integrations/sns/events?workflow=&status=&limit=&offset=` | Business-scoped, paginated workflow history |
+| `GET /api/v1/integrations/sns/activity?limit=` | Recent business-scoped workflow events |
+| `POST /api/v1/integrations/sns/events/{id}/retry` | Retry a failed SNS event using the same event and idempotency key |
+| `POST /api/v1/integrations/sns/daily-summary` | Queue a transaction-derived daily summary |
+| `POST /api/v1/integrations/sns/weekly-summary` | Queue a transaction-derived 7-day summary |
+| `POST /api/v1/integrations/sns/monthly-report?year=&month=` | Queue and store a transaction-derived monthly report |
+| `POST /api/v1/integrations/sns/payment-reminders/check` | Check overdue business invoices |
+| `POST /api/v1/integrations/sns/callback` | Shared-secret callback, only if configured and supported by Workbench |
 
-The event table stores a UUID, business, workflow, event type, payload, status (`pending`, `triggered`, `completed`, `failed`), execution reference, result summary, safe error message, unique idempotency key, attempt count, and timestamps. Duplicate triggers return the existing event and make no second workflow call. Transaction calls are queued only after the financial transaction commit. The callback never writes to transactions, invoices, or any other financial table.
+The event record stores `businessId`, event type, validated payload, status (`pending`, `triggered`, `completed`, `failed`), execution reference, attempt count, error/result metadata, idempotency key, and timestamps. HTTP 4xx responses are not retried; network errors, timeouts, and 5xx responses use bounded exponential retries. A workflow failure is logged and does not roll back an already committed transaction.
 
-The older `/api/v1/integrations/events` endpoints remain for compatibility, but those manually submitted events are not dispatched as SNS workflows.
+Daily, weekly, and monthly trigger endpoints are authenticated manual triggers. Configure scheduling in Workbench only if its actual scheduler supports calling the documented API with a valid authorized credential. FinTrack does not claim that a scheduler or automatic callback is enabled merely because webhook URLs are configured.
 
-## Environment variable table
+## MongoDB collections and transaction storage
 
-| Variable | Default | Description |
-|---|---:|---|
-| `SNS_ENABLED` | `false` | Master opt-in switch |
-| `SNS_BASE_URL` | empty | Optional base used to resolve relative workflow URLs |
-| `SNS_API_KEY` | empty | Secret sent only in the configured outbound auth header |
-| `SNS_AUTH_HEADER_NAME` | `Authorization` | Outbound authentication header name |
-| `SNS_AUTH_SCHEME` | `Bearer` | Outbound auth scheme; empty means send the key without a scheme |
-| `SNS_CALLBACK_SECRET` | empty | Shared secret required for callback requests |
-| `SNS_CALLBACK_SECRET_HEADER` | `X-SNS-Callback-Secret` | Header carrying the callback secret |
-| `SNS_TIMEOUT_SECONDS` | `10` | Per-attempt HTTP timeout |
-| `SNS_MAX_RETRIES` | `2` | Retries after network/timeout and HTTP 5xx errors |
-| `SNS_WF_TRANSACTION_URL` | empty | Transaction workflow webhook URL |
-| `SNS_WF_PAYMENT_REMINDER_URL` | empty | Payment reminder workflow webhook URL |
-| `SNS_WF_DAILY_SUMMARY_URL` | empty | Daily summary workflow webhook URL |
-| `SNS_WF_MONTHLY_REPORT_URL` | empty | Monthly report workflow webhook URL |
-| `SNS_WF_EXPENSE_ALERT_URL` | empty | Expense alert workflow webhook URL |
-| `SNS_RESPONSE_ROOT_FIELD` | empty | Optional dotted path to the response object containing the reference |
-| `SNS_RESPONSE_EXECUTION_REFERENCE_FIELD` | `execution_reference` | Dotted path to execution reference in the response object |
-| `SNS_CALLBACK_BODY_PATH` | empty | Optional dotted path to the callback object |
-| `SNS_CALLBACK_EVENT_ID_OUTBOUND_FIELD` | empty | Optional trigger-payload field carrying the FinTrack event UUID for callback correlation |
-| `SNS_CALLBACK_EVENT_ID_FIELD` | `event_id` | Callback field containing the integration event UUID |
-| `SNS_CALLBACK_STATUS_FIELD` | `status` | Callback field containing terminal status |
-| `SNS_CALLBACK_EXECUTION_REFERENCE_FIELD` | `execution_reference` | Callback execution-reference field |
-| `SNS_CALLBACK_RESULT_SUMMARY_FIELD` | `result_summary` | Callback result-summary field |
-| `SNS_CALLBACK_ERROR_FIELD` | `error` | Callback error field |
-| `SNS_CALLBACK_COMPLETED_VALUE` | `completed` | Callback status value mapped to completed |
-| `SNS_CALLBACK_FAILED_VALUE` | `failed` | Callback status value mapped to failed |
-| `SNS_EXPENSE_THRESHOLD_AMOUNT` | `100000` | Absolute expense threshold in the business's currency |
-| `SNS_EXPENSE_STDDEV_MULTIPLIER` | `3` | Multiplier applied to category standard deviation |
+The API uses `MONGODB_URI` and `MONGODB_DATABASE` from the backend environment. It creates indexes for user emails, business identifiers, transaction business/date/type/category queries, contacts, invoices, payments, categories, audit history, reports, and integration event idempotency.
 
-The following configuration values are individually **UNVERIFIED** — `# UNVERIFIED: confirm against SNS Workbench docs` — and must be checked before use: `SNS_AUTH_HEADER_NAME`, `SNS_AUTH_SCHEME`, `SNS_CALLBACK_SECRET_HEADER`, all five `SNS_WF_*_URL` values, `SNS_RESPONSE_ROOT_FIELD`, `SNS_RESPONSE_EXECUTION_REFERENCE_FIELD`, `SNS_CALLBACK_BODY_PATH`, `SNS_CALLBACK_EVENT_ID_OUTBOUND_FIELD`, `SNS_CALLBACK_EVENT_ID_FIELD`, `SNS_CALLBACK_STATUS_FIELD`, `SNS_CALLBACK_EXECUTION_REFERENCE_FIELD`, `SNS_CALLBACK_RESULT_SUMMARY_FIELD`, `SNS_CALLBACK_ERROR_FIELD`, `SNS_CALLBACK_COMPLETED_VALUE`, and `SNS_CALLBACK_FAILED_VALUE`.
-
-An example with empty secret/URL values is in `backend/.env.example`. Copy it to the backend `.env` and fill secrets using a local secrets-safe method.
-
-## Testing
-
-Run backend tests from `backend/`:
-
-```powershell
-python -m pytest
-```
-
-SNS HTTP tests use `httpx.MockTransport`; they do not call the real SNS Workbench. After configuration, verify each actual workflow with non-production test data and verify callbacks before enabling production automation.
-
-## Error handling and retry
-
-Delivery is done in a FastAPI background task after the financial database commit. HTTP 4xx responses are recorded as failures without retry. Network errors, timeouts, and HTTP 5xx responses are retried with exponential backoff up to `SNS_MAX_RETRIES`; a final failure stores a redacted error description and completion time. Retry API calls reset and reuse the failed event row, same UUID, payload, and idempotency key. A retried or duplicate event does not create a new ledger entry. Successful HTTP acceptance marks the event `triggered`; the callback later marks it `completed` or `failed`.
+MongoDB stores transaction amounts only as integer `amountPaise`; it does not persist a second floating-point rupee amount. Existing dashboard and API output derives rupee `amount` values from paise for compatibility. Transactions include business references, timestamps, and an embedded history of create/update snapshots. The API uses a MongoDB session transaction for transaction-plus-audit writes when the server supports sessions/transactions; standalone local Mongo falls back to atomic single-document writes.
 
 ## Verification checklist
 
-Every item below is **UNVERIFIED** until confirmed against the real SNS Workbench documentation and a test workspace:
-
-- [ ] Each workflow's trigger URL and whether it is absolute or relative (`SNS_WF_*_URL`, optional `SNS_BASE_URL`).
-- [ ] Whether the integration expects the configured outbound authentication header name and scheme, and how the API key should be formatted.
-- [ ] The actual transaction, payment reminder, daily summary, monthly report, and expense-alert input field names/types and any required envelope.
-- [ ] The outbound event-ID correlation property (`SNS_CALLBACK_EVENT_ID_OUTBOUND_FIELD`) that the SNS workflow can copy into its callback.
-- [ ] The successful HTTP status behavior and response JSON shape, including `SNS_RESPONSE_ROOT_FIELD`.
-- [ ] The execution-reference field name/path (`SNS_RESPONSE_EXECUTION_REFERENCE_FIELD`) and whether it is present in the trigger response.
-- [ ] Whether a completion callback is supported, its URL registration procedure, and callback shared-secret header name.
-- [ ] Callback body root/envelope and field names (`SNS_CALLBACK_BODY_PATH` and `SNS_CALLBACK_*_FIELD`).
-- [ ] Callback status values and whether they indicate terminal completed/failed states (`SNS_CALLBACK_COMPLETED_VALUE`, `SNS_CALLBACK_FAILED_VALUE`).
-- [ ] Whether `result_summary` and `error` callback fields are available and their limits/semantics.
-- [ ] That SNS workflows only automate/report these verified payloads and do not modify FinTrack transactions, invoices, or other financial records.
-- [ ] Any SNS rate limits, delivery time limits, and platform retry/duplicate-delivery behavior that affect production configuration.
+- [ ] Confirm Workbench can reach the deployed FastAPI HTTPS URL.
+- [ ] Confirm the Workbench HTTP Request node sends a valid FinTrack bearer token from protected credentials.
+- [ ] Confirm the business key belongs to that token's user.
+- [ ] Verify `amountPaise` is an integer and the type/date/category pass backend validation.
+- [ ] Send the same `Idempotency-Key` twice and verify the same transaction ID is returned only once.
+- [ ] Check the transaction and audit record in MongoDB Atlas and compare collection counts before/after import.
+- [ ] If outbound workflow is enabled, verify its actual URL, auth header, event payload, idempotency handling, and execution log in Workbench.
+- [ ] Verify any callback contract, header, terminal statuses, and response shape before configuring callback secrets.
+- [ ] Do not remove the legacy MySQL/Alembic files or database backup until login, transaction retrieval, financial summaries, and imported record counts are reconciled.

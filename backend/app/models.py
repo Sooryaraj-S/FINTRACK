@@ -1,143 +1,87 @@
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
-from uuid import UUID, uuid4
+from typing import Any
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, Uuid
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-
-from .database import Base
+from bson import ObjectId
+from bson.decimal128 import Decimal128
+from pydantic import BaseModel, ConfigDict
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class Business(Base):
-    __tablename__ = "businesses"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(160))
-    owner_name: Mapped[str] = mapped_column(String(120))
-    category: Mapped[str] = mapped_column(String(80), default="Other")
-    currency: Mapped[str] = mapped_column(String(3), default="USD")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    users: Mapped[list["User"]] = relationship(back_populates="business")
+def new_id() -> ObjectId:
+    return ObjectId()
 
 
-class BusinessCategory(Base):
-    __tablename__ = "business_categories"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(80), unique=True)
-
-
-class User(Base):
-    __tablename__ = "users"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
-    password_hash: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    business: Mapped[Business] = relationship(back_populates="users")
+def parse_id(value: str | ObjectId) -> ObjectId | None:
+    if isinstance(value, ObjectId):
+        return value
+    return ObjectId(value) if ObjectId.is_valid(value) else None
 
 
-class Transaction(Base):
-    __tablename__ = "transactions"
-    __table_args__ = (Index("ix_transactions_business_date", "business_id", "transaction_date"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    type: Mapped[str] = mapped_column(String(32))
-    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
-    category: Mapped[str] = mapped_column(String(100))
-    description: Mapped[str] = mapped_column(String(240), default="")
-    transaction_date: Mapped[date] = mapped_column(Date)
-    payment_method: Mapped[str] = mapped_column(String(40), default="Cash")
-    contact_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
-    notes: Mapped[str] = mapped_column(Text, default="")
-    is_credit: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+def as_decimal(value: Decimal | Decimal128 | int | float | str) -> Decimal:
+    if isinstance(value, Decimal128):
+        return value.to_decimal()
+    return Decimal(str(value))
 
 
-class IntegrationEvent(Base):
-    __tablename__ = "integration_events"
-    __table_args__ = (Index("ix_integration_events_business_created", "business_id", "created_at"),)
-
-    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    workflow_name: Mapped[str] = mapped_column(String(80))
-    event_type: Mapped[str] = mapped_column(String(100), index=True)
-    payload: Mapped[dict] = mapped_column(JSON)
-    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
-    execution_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    idempotency_key: Mapped[str] = mapped_column(String(255), unique=True)
-    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+def transaction_amount(document: dict[str, Any]) -> Decimal:
+    if "amountPaise" in document:
+        return (Decimal(document["amountPaise"]) / Decimal(100)).quantize(Decimal("0.01"))
+    if "amount_paise" in document:
+        return (Decimal(document["amount_paise"]) / Decimal(100)).quantize(Decimal("0.01"))
+    return as_decimal(document["amount"])
 
 
-class Invoice(Base):
-    __tablename__ = "invoices"
-    __table_args__ = (Index("ix_invoices_business_due_date", "business_id", "due_date"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
-    amount_due: Mapped[Decimal] = mapped_column(Numeric(12, 2))
-    due_date: Mapped[date] = mapped_column(Date)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+def transaction_date(document: dict[str, Any]) -> str:
+    return document.get("transactionDate", document.get("transaction_date", ""))
 
 
-class Customer(Base):
-    __tablename__ = "customers"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(160))
-    email: Mapped[str] = mapped_column(String(255), default="")
-    phone: Mapped[str] = mapped_column(String(40), default="")
-    address: Mapped[str] = mapped_column(String(300), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class Supplier(Base):
-    __tablename__ = "suppliers"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(160))
-    email: Mapped[str] = mapped_column(String(255), default="")
-    phone: Mapped[str] = mapped_column(String(40), default="")
-    address: Mapped[str] = mapped_column(String(300), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+def to_mongo(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return Decimal128(value)
+    if isinstance(value, BaseModel):
+        return to_mongo(value.model_dump(mode="python"))
+    if isinstance(value, dict):
+        return {key: to_mongo(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [to_mongo(item) for item in value]
+    return value
 
 
-class ExpenseCategory(Base):
-    __tablename__ = "expense_categories"
+def public_document(document: dict[str, Any] | None) -> dict[str, Any] | None:
+    if document is None:
+        return None
+    result: dict[str, Any] = {}
+    for key, value in document.items():
+        if key == "_id":
+            result["id"] = str(value)
+        elif isinstance(value, ObjectId):
+            result[key] = str(value)
+        elif isinstance(value, Decimal128):
+            result[key] = value.to_decimal()
+        elif isinstance(value, list):
+            result[key] = [public_document(item) if isinstance(item, dict) else item for item in value]
+        elif isinstance(value, dict):
+            result[key] = public_document(value)
+        else:
+            result[key] = value
+    if "amountPaise" in document:
+        result["amount"] = float(Decimal(document["amountPaise"]) / Decimal(100))
+    elif "amount_paise" in document:
+        result["amount"] = float(Decimal(document["amount_paise"]) / Decimal(100))
+    if "transactionDate" in document:
+        result["transaction_date"] = document["transactionDate"]
+    if "paymentMethod" in document:
+        result["payment_method"] = document["paymentMethod"]
+    if "createdAt" in document:
+        result["created_at"] = document["createdAt"]
+    if "updatedAt" in document:
+        result["updated_at"] = document["updatedAt"]
+    return result
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(100))
 
-
-class IncomeCategory(Base):
-    __tablename__ = "income_categories"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(100))
-
-
-class AuditLog(Base):
-    __tablename__ = "audit_logs"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    action: Mapped[str] = mapped_column(String(100))
-    entity_type: Mapped[str] = mapped_column(String(80))
-    entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+class MongoDocument(BaseModel):
+    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
